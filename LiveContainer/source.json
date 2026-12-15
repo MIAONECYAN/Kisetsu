@@ -20,12 +20,12 @@
       ],
       "versions": [
         {
-          "version": "1.0.18",
-          "buildVersion": "19",
-          "date": "2026-11-18T06:28:24Z",
-          "localizedDescription": "轻点输入框外即可收起键盘，保留已输入内容，不影响按钮点击、输入框切换和中文选字。",
+          "version": "1.0.19",
+          "buildVersion": "20",
+          "date": "2026-12-15T15:15:18Z",
+          "localizedDescription": "配套版本。后端修复订阅刷新时重复发送空的批量下载通知的问题。请更新后端，iPhone 客户端无需单独升级。",
           "downloadURL": "https://raw.githubusercontent.com/MIAONECYAN/Kisetsu/main/LiveContainer/Kisetsu.ipa",
-          "size": 5997622,
+          "size": 5997621,
           "minOSVersion": "26.0"
         }
       ],

@@ -1008,10 +1008,10 @@ async def _refresh_subscription_once(
     diagnostics.has_more = search_diagnostics.has_more
     fresh, history_skipped = dedupe_results(store, matched, subscription_id=subscription.id)
     skipped = list(history_skipped)
+    automatic = auto_download_enabled and subscription.auto_download
     download_candidates = list(fresh)
-    fulfillment_blocked_fingerprints: set[str] = set()
     fulfillment_skip_count = 0
-    if auto_download_enabled and subscription.auto_download and fresh:
+    if automatic and fresh:
         media_index = build_subscription_episode_media_index(subscription, store)
         active_episode_keys = submitted_episode_keys(subscription, store)
         download_candidates = []
@@ -1031,15 +1031,17 @@ async def _refresh_subscription_once(
             if not reason and decision.episode_keys.intersection(active_episode_keys):
                 reason = "该剧集已有有效下载任务或等待整理记录"
             if reason:
-                fingerprint = fingerprint_result(result)
-                fulfillment_blocked_fingerprints.add(fingerprint)
                 fulfillment_skip_count += 1
                 skipped.append(result)
                 warnings.append(f"{reason}，跳过自动下载：{result.title}")
                 continue
+            # Display-only collections remain matches, never submissions, failures or deferrals.
+            if not should_auto_download(subscription, result, effective_rules):
+                warnings.append(f"合集资源按当前策略仅显示，不自动下载：{result.title}")
+                continue
             download_candidates.append(result)
     size_preference_skip_count = 0
-    if auto_download_enabled and subscription.auto_download and download_candidates:
+    if automatic and download_candidates:
         download_candidates, size_preference_skipped = _prefer_largest_single_episode_resources(
             subscription,
             download_candidates,
@@ -1067,7 +1069,7 @@ async def _refresh_subscription_once(
         history_status = str((history_item or {}).get("status") or "")
         statuses[fingerprint] = history_status if history_status not in {"", "error", "dry_run"} else "skipped"
 
-    if auto_download_enabled and subscription.auto_download:
+    if automatic:
         downloader_type = stored_downloader_routing(store).subscription_downloader
         try:
             if downloader_type == "qbittorrent" and qbittorrent_config is not None:
@@ -1115,9 +1117,6 @@ async def _refresh_subscription_once(
                         deferred_count += 1
                         deferred_results.append(result)
                         continue
-                    if not should_auto_download(subscription, result, effective_rules):
-                        warnings.append(f"合集资源按当前策略仅显示，不自动下载：{result.title}")
-                        continue
                     parsed = analyze_search_result(
                         result,
                         effective_rules,
@@ -1140,7 +1139,6 @@ async def _refresh_subscription_once(
                         reason = "同一剧集本轮已有自动下载决策"
                     if reason:
                         statuses[fingerprint] = "skipped"
-                        fulfillment_blocked_fingerprints.add(fingerprint)
                         fulfillment_skip_count += 1
                         if result not in skipped:
                             skipped.append(result)
@@ -1282,17 +1280,15 @@ async def _refresh_subscription_once(
         error_count=error_count,
         warnings=response_warnings,
     )
-    notification_results = [
-        result
-        for result in download_candidates
-        if fingerprint_result(result) not in fulfillment_blocked_fingerprints
-    ]
-    if auto_download_enabled and subscription.auto_download and len(notification_results) >= 2:
+    # Only actual download decisions determine the notification type and episode range.
+    outcomes = [*added, *reconciled_results, *pending_results, *failed_results, *deferred_results]
+    if len(outcomes) >= 2 or pending_results or reconciled_results:
+        summary_key = "download_batch_summary" if len(outcomes) >= 2 else "download_submission_summary"
         event = download_batch_summary_event(
             store,
             subscription,
-            notification_results,
-            event_key=f"download_batch_summary:{subscription.id}:{history['id']}",
+            outcomes,
+            event_key=f"{summary_key}:{subscription.id}:{history['id']}",
             matched_count=len(matched),
             added_count=len(added),
             reconciled_count=len(reconciled_results) + reconciled_pending_count,
@@ -1309,47 +1305,33 @@ async def _refresh_subscription_once(
             if history_ids.get(fingerprint_result(item)) is not None
         ]
         await send_or_defer_size_notification(store, event, targets)
-    elif auto_download_enabled and subscription.auto_download and len(notification_results) == 1:
-        result = notification_results[0]
+    elif added:
+        result = added[0]
         fingerprint = fingerprint_result(result)
-        if result in added:
-            history_item = store.get_history_by_fingerprint(fingerprint) or {}
-            history_id = history_ids.get(fingerprint)
-            event = download_started_event(
-                store,
-                subscription,
-                result,
-                history_id,
-                history_item.get("save_path"),
-                size_bytes=confirmed_sizes.get(fingerprint),
-                downloader_type=downloader_type,
-            )
-            targets = [history_size_target(history_id, confirmed_sizes.get(fingerprint) or resource_total_size_bytes(result))] if history_id is not None else []
-            await send_or_defer_size_notification(store, event, targets)
-        elif result in failed_results:
-            await NotificationService(store).send_best_effort(
-                download_failed_event(store, subscription, result, failure_messages.get(fingerprint, "下载任务提交失败"))
-            )
-        elif result in pending_results:
-            await NotificationService(store).send_best_effort(
-                download_batch_summary_event(
-                    store,
-                    subscription,
-                    [result],
-                    event_key=f"download_submission_summary:{subscription.id}:{history['id']}",
-                    matched_count=len(matched),
-                    added_count=0,
-                    reconciled_count=0,
-                    pending_count=1,
-                    failed_count=0,
-                )
-            )
-        else:
-            event = subscription_new_resource_event(store, subscription, notification_results)
-            if event is not None:
-                await NotificationService(store).send_best_effort(event)
+        history_item = store.get_history_by_fingerprint(fingerprint) or {}
+        history_id = history_ids[fingerprint]
+        event = download_started_event(
+            store,
+            subscription,
+            result,
+            history_id,
+            history_item.get("save_path"),
+            size_bytes=confirmed_sizes.get(fingerprint),
+            downloader_type=downloader_type,
+        )
+        targets = [history_size_target(history_id, confirmed_sizes.get(fingerprint) or resource_total_size_bytes(result))]
+        await send_or_defer_size_notification(store, event, targets)
+    elif failed_results:
+        result = failed_results[0]
+        message = failure_messages.get(fingerprint_result(result), "下载任务提交失败")
+        await NotificationService(store).send_best_effort(download_failed_event(store, subscription, result, message))
     else:
-        event = subscription_new_resource_event(store, subscription, notification_results)
+        # A display-only match has no download history, even after many refreshes.
+        discoveries = fresh if not automatic else [
+            item.result for item in match_records
+            if item.status == "new" and item.first_seen_at == item.last_seen_at
+        ]
+        event = subscription_new_resource_event(store, subscription, discoveries)
         if event is not None:
             await NotificationService(store).send_best_effort(event)
     return RefreshResponse(
